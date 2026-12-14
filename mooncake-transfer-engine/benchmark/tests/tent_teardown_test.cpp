@@ -14,6 +14,7 @@
 
 #include "tent_backend.h"
 #include "split_output.h"
+#include "tent/thirdparty/nlohmann/json.h"
 #include "tent/runtime/transfer_engine_impl.h"
 #include "tent/runtime/transport.h"
 #include "batch_submit.h"
@@ -22,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <optional>
 #include <unistd.h>
@@ -260,7 +262,15 @@ TEST_P(TENTTeardownTest, DrainTimeoutRetainsEngineAndBuffer) {
 }
 
 TEST_P(TENTTeardownTest, CompletedBatchReleasesEngineAndBuffer) {
-    EXPECT_GE(transfer(), 0);
+    const double elapsed_us = transfer();
+    EXPECT_GE(elapsed_us, 0);
+    if (GetParam()) {
+        closeSplitOutput();
+        std::ifstream input(path_);
+        const auto sample = nlohmann::json::parse(input);
+        EXPECT_DOUBLE_EQ(elapsed_us, sample.at("submit_us").get<double>() +
+                                         sample.at("wait_us").get<double>());
+    }
     EXPECT_EQ(TENTBenchRunnerTestPeer::abandoned(*runner_), 0u);
     runner_.reset();
     EXPECT_TRUE(metadata_.expired());

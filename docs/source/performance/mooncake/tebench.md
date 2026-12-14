@@ -295,7 +295,7 @@ dropping targets from the result.
 phases, pass `--split_output_jsonl=<path>` on the **initiator**. Default is
 empty: the transfer loop is unchanged, with no extra clocks or I/O.
 
-When set, each completed transfer appends one JSON line:
+Each completed non-parallel batch appends one buffered JSON line.
 
 ```json
 {"block_size":4096,"batch_size":1,"warmup":false,"submit_us":2.613,"wait_us":10.874,"polls":901}
@@ -309,11 +309,17 @@ When set, each completed transfer appends one JSON line:
 | `wait_us` | Time from submit return until the batch reports COMPLETED, in microseconds with ns precision |
 | `polls` | Number of status polls in that wait |
 
-The file is opened once as `std::ofstream` and written with stream buffering.
-Filter on `warmup` when summarizing; warmup includes one-time costs such as
-connection setup. This log is for
-control-path analysis. Do not treat `wait_us` or table `BW` as a substitute
-for an application poll interval.
+For both classic and TENT, each ordinary batch contributes
+`submit_us + wait_us` to the transfer statistics. Exclude warmup rows and
+compute percentiles on these per-row sums. The timer stops before formatting
+and writing the log or releasing the batch. A slow output file can still
+increase wall-clock `Avg Lat` and reduce `BW` by delaying the next transfer.
+Leave split logging disabled when measuring throughput.
+
+Batches accepted for parallel submission use one parent timer across the
+sub-batches and emit no split row. Their submit and wait phases can overlap.
+The split log is for control-path analysis. Neither `wait_us` nor table `BW`
+measures an application poll interval.
 
 ```bash
 ./tebench \

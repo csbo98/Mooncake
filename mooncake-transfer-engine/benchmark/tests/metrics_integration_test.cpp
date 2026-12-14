@@ -17,15 +17,20 @@
 #include <ylt/coro_http/coro_http_client.hpp>
 
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
+#include "split_output.h"
 #include "te_backend.h"
+#include "tent/thirdparty/nlohmann/json.h"
 #include "tent/common/types.h"
 #include "transfer_engine_metrics.h"
 #include "transfer_metadata_plugin.h"
@@ -66,6 +71,7 @@ class BenchMetricsIntegrationTest : public ::testing::Test {
     }
 
     void TearDown() override {
+        mooncake::tent::closeSplitOutput();
         if (started_) initiator_->stopInitiator();
         initiator_.reset();
         target_.reset();
@@ -140,13 +146,26 @@ TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
     uint64_t read_bytes = 0, write_bytes = 0;
     ASSERT_NO_FATAL_FAILURE(checkMetrics(read_bytes, write_bytes, block_size));
 
+    std::string path = testing::TempDir() + "tebench-timing-XXXXXX";
+    const int fd = mkstemp(path.data());
+    ASSERT_GE(fd, 0);
+    close(fd);
+    std::string error;
+    const bool opened = mooncake::tent::openSplitOutput(path, &error);
+    std::ifstream input(path);
+    std::remove(path.c_str());
+    ASSERT_TRUE(opened) << error;
+    ASSERT_TRUE(input);
+
+    std::vector<double> durations;
     for (auto opcode :
          {mooncake::tent::WRITE, mooncake::tent::READ, mooncake::tent::READ}) {
         if (opcode == mooncake::tent::READ) std::memset(source, 0, bytes);
-        ASSERT_GE(initiator_->runSingleTransfer(*local, segment, *remote,
-                                                block_size, batch_size, opcode,
-                                                0, IntentType::INTENT_UNSPEC),
-                  0);
+        const double elapsed_us = initiator_->runSingleTransfer(
+            *local, segment, *remote, block_size, batch_size, opcode, 0,
+            IntentType::INTENT_UNSPEC);
+        ASSERT_GE(elapsed_us, 0);
+        durations.push_back(elapsed_us);
         EXPECT_EQ(
             std::memcmp(opcode == mooncake::tent::WRITE ? destination : source,
                         payload.data(), bytes),
@@ -154,6 +173,15 @@ TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
         (opcode == mooncake::tent::READ ? read_bytes : write_bytes) += bytes;
         ASSERT_NO_FATAL_FAILURE(
             checkMetrics(read_bytes, write_bytes, block_size));
+    }
+
+    mooncake::tent::closeSplitOutput();
+    for (double elapsed_us : durations) {
+        std::string line;
+        ASSERT_TRUE(std::getline(input, line));
+        const auto sample = nlohmann::json::parse(line);
+        EXPECT_DOUBLE_EQ(elapsed_us, sample.at("submit_us").get<double>() +
+                                         sample.at("wait_us").get<double>());
     }
 }
 

@@ -846,6 +846,7 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
     auto polled = waitForBatch(batch_id, overall_status, polls);
     if (!polled.ok()) return fail("Failed to poll transfer", polled);
     if (overall_status.s == TransferStatusEnum::COMPLETED) {
+        // End the transfer sample before split logging and batch cleanup.
         const uint64_t total_ns = timer.lap_ns(false);
         if (splitOutputEnabled()) {
             logSplitXfer({block_size, batch_size, splitWarmup(), submit_ns,
@@ -853,8 +854,7 @@ double TEBenchRunner::runSingleTransfer(uint64_t local_addr, uint64_t target_id,
         }
         auto released = releaseFinishedBatch(*engine_, batch_id);
         if (!released.ok()) return fail("Failed to free batch", released);
-        return static_cast<double>(parent_timer.lap_ns(false)) /
-               kNanosecondsPerMicrosecond;
+        return static_cast<double>(total_ns) / kNanosecondsPerMicrosecond;
     }
     if (overall_status.s == TransferStatusEnum::PENDING) {
         // Abandoned after a stop; waitForBatch() already counted it.
