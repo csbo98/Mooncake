@@ -165,9 +165,28 @@ class ShmTransport : public Transport {
                              int* error = nullptr, bool populate = false);
     static void unlinkShmEntry(const AllocatedShmEntry& entry);
 
+    // Owned by a single submission. Repeated requests can share a pin until
+    // all slices finish copying, but never carry it into the next submission.
+    struct BatchPin {
+        MappingPin pin;
+        bool reused = false;
+    };
+
+    struct BatchPins {
+        // The common case needs one pin and no heap allocation.
+        BatchPin last;
+        std::vector<BatchPin> earlier;
+    };
+
+    Status relocateForBatch(const TransferRequest& request, uint64_t& dest_addr,
+                            BatchPins& pins);
+
     Status relocateSharedMemoryAddress(uint64_t& dest_addr, uint64_t length,
                                        uint64_t target_id,
-                                       MappingPin* pin = nullptr);
+                                       MappingPin* pin = nullptr,
+                                       BatchPin* previous = nullptr);
+
+    static Status validateReusedPins(const BatchPins& pins);
 
     static bool tryResolve(const RelocateMap& relocate_map, uint64_t& dest_addr,
                            uint64_t length, const std::string& shm_name,

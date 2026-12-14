@@ -23,6 +23,7 @@
 #include <sys/vfs.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstdint>
 #include <cstring>
@@ -755,7 +756,8 @@ void ShmTransport::adoptPin(std::shared_ptr<OpenedShmEntry> entry,
 Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                                                  uint64_t length,
                                                  uint64_t target_id,
-                                                 MappingPin* pin) {
+                                                 MappingPin* pin,
+                                                 BatchPin* previous) {
     if (pin) pin->reset();
     if (!metadata_) {
         return Status::InvalidArgument("SHM transport is not installed");
@@ -791,19 +793,18 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
                             &hit) ||
                 !hit) {
                 hit.reset();
+            } else if (previous && previous->pin.entry_ == hit) {
+                // Reuse only after checking this request's segment, name,
+                // range and mapping identity under the cache lock.
+                previous->reused = true;
+                dest_addr = requested_addr - buffer->addr +
+                            reinterpret_cast<uint64_t>(hit->shm_addr);
+                return Status::OK();
+            } else if (pin) {
+                // Eviction needs the write lock. Take the atomic pin while
+                // the lookup still holds the read lock.
+                hit->pin_count.fetch_add(1, std::memory_order_acq_rel);
             }
-        }
-        if (hit && pin) {
-            bool pinned = false;
-            {
-                RWSpinlock::WriteGuard guard(relocate_lock_);
-                if (!hit->stale.load(std::memory_order_acquire) &&
-                    hit->shm_addr) {
-                    hit->pin_count.fetch_add(1, std::memory_order_acq_rel);
-                    pinned = true;
-                }
-            }
-            if (!pinned) hit.reset();
         }
         if (hit) {
             // Cached mmap stays valid after shm_unlink. Probe the name so a
@@ -920,6 +921,39 @@ Status ShmTransport::relocateSharedMemoryAddress(uint64_t& dest_addr,
     return attempt(true);
 }
 
+Status ShmTransport::relocateForBatch(const TransferRequest& request,
+                                      uint64_t& dest_addr, BatchPins& pins) {
+    dest_addr = request.target_offset;
+    if (request.target_id == LOCAL_SEGMENT_ID) return Status::OK();
+
+    if (!pins.last.pin) {
+        return relocateSharedMemoryAddress(dest_addr, request.length,
+                                           request.target_id, &pins.last.pin);
+    }
+
+    MappingPin pin;
+    Status status = relocateSharedMemoryAddress(
+        dest_addr, request.length, request.target_id, &pin, &pins.last);
+    if (status.ok() && pin) {
+        pins.earlier.push_back(std::move(pins.last));
+        pins.last = {std::move(pin), false};
+    }
+    return status;
+}
+
+Status ShmTransport::validateReusedPins(const BatchPins& pins) {
+    // A pin protects the local mapping, not the peer's name. If the name is
+    // gone at the final check, reject the submission before copying any data.
+    auto missing = [](const BatchPin& item) {
+        return item.reused && !shmObjectExists(item.pin.entry_->shm_name);
+    };
+    if (missing(pins.last) ||
+        std::any_of(pins.earlier.begin(), pins.earlier.end(), missing)) {
+        return Status::Memory("Shared memory disappeared during submission");
+    }
+    return Status::OK();
+}
+
 Status ShmTransport::copySlice(TransferTask& task,
                                const TransferRequest& request,
                                uint64_t dest_addr) {
@@ -976,17 +1010,16 @@ Status ShmTransport::submitTransfer(
 
     std::vector<uint64_t> dest_addrs;
     dest_addrs.reserve(entries.size());
-    std::vector<MappingPin> pins(entries.size());
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const auto& request = entries[i];
-        uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            Status status = relocateSharedMemoryAddress(
-                dest_addr, request.length, request.target_id, &pins[i]);
-            if (!status.ok()) return status;
-        }
+    BatchPins pins;
+    for (const auto& request : entries) {
+        uint64_t dest_addr;
+        Status status = relocateForBatch(request, dest_addr, pins);
+        if (!status.ok()) return status;
         dest_addrs.push_back(dest_addr);
     }
+
+    Status validated = validateReusedPins(pins);
+    if (!validated.ok()) return validated;
 
     size_t task_id = batch_desc.task_list.size();
     batch_desc.task_list.resize(task_id + entries.size());
@@ -1003,26 +1036,18 @@ Status ShmTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
     std::vector<uint64_t> dest_addrs;
     dest_addrs.reserve(task_list.size());
-    std::vector<MappingPin> pins(task_list.size());
+    BatchPins pins;
     Status first_error = Status::OK();
-    for (size_t i = 0; i < task_list.size(); ++i) {
-        auto* task = task_list[i];
+    for (auto* task : task_list) {
         assert(task);
         assert(task->request);
-        const auto& request = *task->request;
-        uint64_t dest_addr = request.target_offset;
-        if (request.target_id != LOCAL_SEGMENT_ID) {
-            Status status = relocateSharedMemoryAddress(
-                dest_addr, request.length, request.target_id, &pins[i]);
-            if (!status.ok()) {
-                if (first_error.ok()) first_error = status;
-                dest_addrs.push_back(0);
-                continue;
-            }
-        }
+        uint64_t dest_addr;
+        Status status = relocateForBatch(*task->request, dest_addr, pins);
+        if (!status.ok() && first_error.ok()) first_error = status;
         dest_addrs.push_back(dest_addr);
     }
 
+    if (first_error.ok()) first_error = validateReusedPins(pins);
     if (!first_error.ok()) {
         for (auto* task : task_list) failSlice(*task, *task->request);
         return first_error;

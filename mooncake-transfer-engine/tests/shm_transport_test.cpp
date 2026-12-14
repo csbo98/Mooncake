@@ -80,6 +80,18 @@ class ShmTransportTestPeer {
                                                      pin.get());
     }
 
+    using BatchPins = ShmTransport::BatchPins;
+
+    static Status relocateForBatch(ShmTransport& transport,
+                                   const Transport::TransferRequest& request,
+                                   uint64_t& address, BatchPins& pins) {
+        return transport.relocateForBatch(request, address, pins);
+    }
+
+    static Status validateReusedPins(const BatchPins& pins) {
+        return ShmTransport::validateReusedPins(pins);
+    }
+
     static uint32_t pinCount(ShmTransport& transport,
                              Transport::SegmentID target_id, uint64_t addr) {
         RWSpinlock::ReadGuard guard(transport.relocate_lock_);
@@ -591,6 +603,98 @@ TEST(ShmTransportTest, RelocateCopySurvivesConcurrentCap) {
     EXPECT_EQ(static_cast<unsigned char*>(files.front()->addr())[0], 0x5a);
 }
 
+TEST(ShmTransportTest, BatchRechecksEarlierSharedPinBeforeCopy) {
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile first(size, "first"), second(size, "second");
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    addPeerBuffers(*metadata,
+                   {{first.name(), kRemoteAddress},
+                    {second.name(), kRemoteAddress + size}},
+                   size);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    Transport::TransferRequest req{};
+    req.target_id = kPeerSegmentId;
+    req.length = 8;
+    {
+        ShmTransportTestPeer::BatchPins pins;
+        auto resolve = [&](uint64_t offset, uint64_t& address) {
+            req.target_offset = kRemoteAddress + offset;
+            return ShmTransportTestPeer::relocateForBatch(transport, req,
+                                                          address, pins);
+        };
+        uint64_t base, next;
+        ASSERT_TRUE(resolve(0, base).ok());
+        ASSERT_TRUE(resolve(16, next).ok());
+        EXPECT_EQ(next, base + 16);
+        EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                                 kRemoteAddress),
+                  1);
+        // Switching objects prunes the first mapping from the cache. Both
+        // previously resolved addresses must remain live until pins drop.
+        static_cast<char*>(first.addr())[16] = 'x';
+        const uint64_t shared = next;
+        addPeerSegment(*metadata, second.name(), kRemoteAddress + size, size);
+        ASSERT_TRUE(resolve(size, next).ok());
+        EXPECT_EQ(ShmTransportTestPeer::mappingCount(transport, kPeerSegmentId),
+                  1);
+        EXPECT_EQ(*reinterpret_cast<char*>(shared), 'x');
+        ASSERT_TRUE(ShmTransportTestPeer::validateReusedPins(pins).ok());
+        ASSERT_EQ(shm_unlink(first.name().c_str()), 0);
+        EXPECT_TRUE(ShmTransportTestPeer::validateReusedPins(pins).IsMemory());
+    }
+    EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                             kRemoteAddress),
+              0);
+    EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                             kRemoteAddress + size),
+              0);
+}
+
+TEST(ShmTransportTest, BatchReuseTracksOffsetsAndReplacementAtSameAddress) {
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile first(size, "first"), second(size, "second");
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    char a = 'a', b = 'b';
+    Transport::TransferRequest req{};
+    req.opcode = Transport::TransferRequest::WRITE;
+    req.source = &a;
+    req.target_id = kPeerSegmentId;
+    req.target_offset = kRemoteAddress;
+    req.length = 1;
+    auto next = req;
+    next.source = &b;
+    next.target_offset += 42;
+
+    for (auto* file : {&first, &second}) {
+        addPeerSegment(*metadata, file->name(), kRemoteAddress, size);
+        auto batch = transport.allocateBatchID(2);
+        ASSERT_NE(batch, static_cast<Transport::BatchID>(ERR_MEMORY));
+        ASSERT_TRUE(transport.submitTransfer(batch, {req, next}).ok());
+        for (size_t i = 0; i < 2; ++i) {
+            Transport::TransferStatus status;
+            ASSERT_TRUE(transport.getTransferStatus(batch, i, status).ok());
+            EXPECT_EQ(status.s, Transport::TransferStatusEnum::COMPLETED);
+        }
+        ASSERT_TRUE(transport.freeBatchID(batch).ok());
+        EXPECT_EQ(static_cast<char*>(file->addr())[0], a);
+        EXPECT_EQ(static_cast<char*>(file->addr())[42], b);
+        EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                                 kRemoteAddress),
+                  0);
+        ++a;
+        ++b;
+    }
+    EXPECT_EQ(static_cast<char*>(first.addr())[0], 'a');
+    EXPECT_EQ(static_cast<char*>(first.addr())[42], 'b');
+}
+
 TEST(ShmTransportTest, SubmitIsAllOrNothingWhenRelocateFailsMidBatch) {
     const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     ScopedShmFile shm_file(page_size);
@@ -614,12 +718,27 @@ TEST(ShmTransportTest, SubmitIsAllOrNothingWhenRelocateFailsMidBatch) {
     Transport::TransferRequest bad = ok;
     bad.target_offset = kRemoteAddress + page_size * 8;
 
-    auto batch = transport.allocateBatchID(2);
+    auto batch = transport.allocateBatchID(3);
     ASSERT_NE(batch, static_cast<Transport::BatchID>(ERR_MEMORY));
-    auto status = transport.submitTransfer(batch, {ok, bad});
+    auto status = transport.submitTransfer(batch, {ok, ok, bad});
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x11);
     ASSERT_TRUE(transport.freeBatchID(batch).ok());
+
+    // Also reject a request that starts in the shared mapping but ends past it.
+    bad.target_offset = kRemoteAddress + 1;
+    Transport::TransferTask first, second, last;
+    first.request = second.request = &ok;
+    last.request = &bad;
+    EXPECT_FALSE(transport.submitTransferTask({&first, &second, &last}).ok());
+    for (auto* task : {&first, &second, &last}) {
+        EXPECT_EQ(task->failed_slice_count, 1);
+        EXPECT_EQ(task->success_slice_count, 0);
+    }
+    EXPECT_EQ(static_cast<unsigned char*>(shm_file.addr())[0], 0x11);
+    EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                             kRemoteAddress),
+              0);
 }
 
 TEST(ShmTransportTest, LocalSegmentCopiesWithoutShmOpen) {
