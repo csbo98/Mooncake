@@ -24,7 +24,10 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <barrier>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,9 +36,11 @@
 #include <vector>
 
 #include "common.h"
+#include "config.h"
 #include "multi_transport.h"
 #include "shm_hugepage_test_util.h"
 #include "transfer_metadata.h"
+#include "transfer_metadata_plugin.h"
 #include "transport/shm_transport/shm_transport.h"
 
 namespace mooncake {
@@ -603,6 +608,82 @@ TEST(ShmTransportTest, RelocateCopySurvivesConcurrentCap) {
     EXPECT_EQ(static_cast<unsigned char*>(files.front()->addr())[0], 0x5a);
 }
 
+namespace {
+
+Status submitShmTasks(ShmTransport& transport,
+                      std::vector<Transport::TransferRequest>& requests) {
+    std::vector<Transport::TransferTask> tasks(requests.size());
+    std::vector<Transport::TransferTask*> list;
+    list.reserve(tasks.size());
+    for (size_t i = 0; i < tasks.size(); ++i) {
+        tasks[i].request = &requests[i];
+        list.push_back(&tasks[i]);
+    }
+    auto status = transport.submitTransferTask(list);
+    for (const auto& task : tasks) {
+        EXPECT_EQ(task.failed_slice_count, status.ok() ? 0u : 1u);
+        EXPECT_EQ(task.success_slice_count, status.ok() ? 1u : 0u);
+    }
+    return status;
+}
+
+}  // namespace
+
+TEST(ShmTransportTest, ConcurrentBatchesReusePinsBeyondMappingCap) {
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t cap = ShmTransportTestPeer::maxMappingsPerTarget();
+    std::vector<std::unique_ptr<ScopedShmFile>> files;
+    std::vector<std::pair<std::string, uint64_t>> buffers;
+    for (size_t i = 0; i <= cap; ++i) {
+        files.push_back(std::make_unique<ScopedShmFile>(size));
+        buffers.emplace_back(files.back()->name(), kRemoteAddress + i * size);
+    }
+    auto metadata = std::make_shared<TransferMetadata>(P2PHANDSHAKE);
+    addPeerBuffers(*metadata, buffers, size);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    // Both batches must exceed the cap before copying. Traverse the same
+    // objects in opposite orders and write disjoint byte pairs in each.
+    std::barrier start(2);
+    auto submit = [&](size_t lane) {
+        using Request = Transport::TransferRequest;
+        std::vector<Request> requests;
+        std::vector<unsigned char> data(2 * files.size());
+        for (size_t i = 0; i < files.size(); ++i) {
+            const size_t index = lane ? cap - i : i;
+            for (size_t j = 0; j < 2; ++j) {
+                requests.push_back({Request::WRITE, &data[2 * index + j],
+                                    kPeerSegmentId,
+                                    buffers[index].second + 2 * lane + j, 1});
+            }
+        }
+        for (int round = 0; round < 8; ++round) {
+            for (size_t i = 0; i < data.size(); ++i)
+                data[i] = static_cast<unsigned char>(1 + i + lane + round);
+            start.arrive_and_wait();
+            const auto status = submitShmTasks(transport, requests);
+            EXPECT_TRUE(status.ok()) << status.ToString();
+            for (size_t i = 0; i < files.size(); ++i) {
+                const auto* dst = static_cast<unsigned char*>(files[i]->addr());
+                EXPECT_EQ(dst[2 * lane], data[2 * i]);
+                EXPECT_EQ(dst[2 * lane + 1], data[2 * i + 1]);
+            }
+        }
+    };
+    std::thread other(submit, 1);
+    submit(0);
+    other.join();
+    EXPECT_EQ(ShmTransportTestPeer::mappingCount(transport, kPeerSegmentId),
+              cap);
+    for (const auto& buffer : buffers) {
+        EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                                 buffer.second),
+                  0u);
+    }
+}
+
 TEST(ShmTransportTest, BatchRechecksEarlierSharedPinBeforeCopy) {
     const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
     ScopedShmFile first(size, "first"), second(size, "second");
@@ -740,6 +821,164 @@ TEST(ShmTransportTest, SubmitIsAllOrNothingWhenRelocateFailsMidBatch) {
                                              kRemoteAddress),
               0);
 }
+
+namespace {
+
+class ShmTestMetadata : public TransferMetadata {
+   public:
+    explicit ShmTestMetadata(std::shared_ptr<MetadataStoragePlugin> storage)
+        : TransferMetadata(std::move(storage)) {}
+};
+
+class ShmTestStorage : public MetadataStoragePlugin {
+   public:
+    bool get(const std::string& key, Json::Value& value) override {
+        auto it = descriptors.find(key);
+        if (it == descriptors.end()) return false;
+        value = it->second;
+        if (on_fetch) on_fetch(value["name"].asString());
+        return true;
+    }
+
+    bool set(const std::string& key, const Json::Value& value) override {
+        descriptors[key] = value;
+        return true;
+    }
+
+    bool remove(const std::string& key) override {
+        descriptors.erase(key);
+        return true;
+    }
+
+    std::function<void(const std::string&)> on_fetch;
+
+   private:
+    std::map<std::string, Json::Value> descriptors;
+};
+
+class ShmBatchRefreshTest : public ::testing::TestWithParam<bool> {
+   protected:
+    void SetUp() override {
+        // Only a failed relocation should fetch a fresh descriptor.
+        globalConfig().metacache = true;
+        globalConfig().te_metadata_refresh_interval_seconds = 0;
+    }
+    void TearDown() override {
+        globalConfig().metacache = saved_cache_;
+        globalConfig().te_metadata_refresh_interval_seconds = saved_interval_;
+    }
+
+   private:
+    const bool saved_cache_ = globalConfig().metacache;
+    const uint64_t saved_interval_ =
+        globalConfig().te_metadata_refresh_interval_seconds;
+};
+
+TEST_P(ShmBatchRefreshTest, UnlinkBeforeCopyRejectsBatchAndRetryRemaps) {
+    const size_t size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    ScopedShmFile old_a(size, "old"), new_a(size, "new"), b(size, "other");
+    auto storage = std::make_shared<ShmTestStorage>();
+    auto metadata = std::make_shared<ShmTestMetadata>(storage);
+    ShmTransport transport;
+    std::string local = "127.0.0.1:19000";
+    ASSERT_EQ(ShmTransportTestPeer::install(transport, local, metadata), 0);
+
+    auto publish = [&](Transport::SegmentID id, const std::string& name,
+                       const std::string& cached, const std::string& current) {
+        auto desc = std::make_shared<TransferMetadata::SegmentDesc>();
+        desc->name = name;
+        desc->protocol = "shm";
+        auto& buffer = desc->buffers.emplace_back();
+        buffer.name = "cpu:0";
+        buffer.addr = kRemoteAddress;
+        buffer.length = size;
+        buffer.shm_name = current;
+        ASSERT_EQ(metadata->updateSegmentDesc(name, *desc), 0);
+        buffer.shm_name = cached;
+        ASSERT_EQ(metadata->addLocalSegment(id, name, std::move(desc)), 0);
+    };
+    constexpr auto peer_b = kPeerSegmentId + 1;
+    ASSERT_NO_FATAL_FAILURE(
+        publish(kPeerSegmentId, "A", old_a.name(), new_a.name()));
+    ASSERT_NO_FATAL_FAILURE(
+        publish(peer_b, "B", b.name() + "_missing", b.name()));
+
+    // The stale B name forces a synchronous refresh after A, local, A have
+    // been resolved. Remove A here, before the final shared-pin validation.
+    std::vector<std::string> fetched;
+    storage->on_fetch = [&](const std::string& name) {
+        fetched.push_back(name);
+        if (name != "B") return;
+        EXPECT_EQ(ShmTransportTestPeer::pinCount(transport, kPeerSegmentId,
+                                                 kRemoteAddress),
+                  1u);
+        std::thread peer(
+            [&] { EXPECT_EQ(shm_unlink(old_a.name().c_str()), 0); });
+        peer.join();
+    };
+
+    using Request = Transport::TransferRequest;
+    char data[] = "abcd";
+    char local_dst = 0;
+    std::vector<Request> requests = {
+        {Request::WRITE, data, kPeerSegmentId, kRemoteAddress, 1},
+        {Request::WRITE, data + 1, LOCAL_SEGMENT_ID,
+         reinterpret_cast<uint64_t>(&local_dst), 1},
+        {Request::WRITE, data + 2, kPeerSegmentId, kRemoteAddress + 1, 1},
+        {Request::WRITE, data + 3, peer_b, kRemoteAddress, 1},
+    };
+    auto submit = [&](bool retry) {
+        if (GetParam()) {
+            auto result = submitShmTasks(transport, requests);
+            EXPECT_TRUE(retry ? result.ok() : result.IsMemory())
+                << result.ToString();
+        } else {
+            auto batch = transport.allocateBatchID(requests.size());
+            ASSERT_TRUE(Transport::isValidBatchID(batch));
+            auto result = transport.submitTransfer(batch, requests);
+            EXPECT_TRUE(retry ? result.ok() : result.IsMemory())
+                << result.ToString();
+            if (!retry) {
+                EXPECT_TRUE(Transport::toBatchDesc(batch).task_list.empty());
+            }
+            if (result.ok()) {
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    Transport::TransferStatus status;
+                    EXPECT_TRUE(
+                        transport.getTransferStatus(batch, i, status).ok());
+                    EXPECT_EQ(status.s,
+                              Transport::TransferStatusEnum::COMPLETED);
+                }
+            }
+            EXPECT_TRUE(transport.freeBatchID(batch).ok());
+        }
+        for (auto peer : {kPeerSegmentId, peer_b}) {
+            EXPECT_EQ(
+                ShmTransportTestPeer::pinCount(transport, peer, kRemoteAddress),
+                0u);
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(submit(false));
+    ASSERT_EQ(fetched, std::vector<std::string>{"B"});
+    EXPECT_EQ(std::memcmp(old_a.addr(), "\0\0", 2), 0);
+    EXPECT_EQ(std::memcmp(new_a.addr(), "\0\0", 2), 0);
+    EXPECT_EQ(local_dst, 0);
+    EXPECT_EQ(*static_cast<char*>(b.addr()), 0);
+
+    // Do not repair the cache in the test. A must refresh on its own.
+    fetched.clear();
+    ASSERT_NO_FATAL_FAILURE(submit(true));
+    EXPECT_EQ(fetched, std::vector<std::string>{"A"});
+    EXPECT_EQ(std::memcmp(old_a.addr(), "\0\0", 2), 0);
+    EXPECT_EQ(std::memcmp(new_a.addr(), "ac", 2), 0);
+    EXPECT_EQ(local_dst, 'b');
+    EXPECT_EQ(*static_cast<char*>(b.addr()), 'd');
+}
+
+INSTANTIATE_TEST_SUITE_P(SubmitPaths, ShmBatchRefreshTest, ::testing::Bool());
+
+}  // namespace
 
 TEST(ShmTransportTest, LocalSegmentCopiesWithoutShmOpen) {
     const size_t length = 4096;
