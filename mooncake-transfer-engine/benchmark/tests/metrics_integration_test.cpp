@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -42,6 +43,31 @@ using mooncake::TransferEngineMetrics;
 using mooncake::tent::IntentType;
 using mooncake::tent::TEBenchRunner;
 using mooncake::tent::XferBenchConfig;
+
+class ScopedEnvironmentVariable {
+   public:
+    ScopedEnvironmentVariable(const char* name, const char* value)
+        : name_(name) {
+        if (const char* previous = std::getenv(name)) previous_ = previous;
+        EXPECT_EQ(setenv(name_, value, 1), 0);
+    }
+
+    ~ScopedEnvironmentVariable() {
+        if (previous_) {
+            setenv(name_, previous_->c_str(), 1);
+        } else {
+            unsetenv(name_);
+        }
+    }
+
+    ScopedEnvironmentVariable(const ScopedEnvironmentVariable&) = delete;
+    ScopedEnvironmentVariable& operator=(const ScopedEnvironmentVariable&) =
+        delete;
+
+   private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
 
 class BenchMetricsIntegrationTest : public ::testing::Test {
    protected:
@@ -125,14 +151,17 @@ class BenchMetricsIntegrationTest : public ::testing::Test {
         }
     }
 
+    ScopedEnvironmentVariable batch_threads_{"MC_BATCH_SUBMIT_THREADS", "2"};
+    ScopedEnvironmentVariable batch_min_size_{"MC_BATCH_SUBMIT_MIN_SIZE", "4"};
     std::unique_ptr<TEBenchRunner> target_, initiator_;
     std::string url_;
     bool started_ = false;
 };
 
 TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
-    constexpr size_t block_size = 4093, batch_size = 3;
-    constexpr size_t bytes = block_size * batch_size;
+    constexpr size_t block_size = 4093;
+    constexpr size_t serial_size = 3, parallel_size = 4;
+    constexpr size_t bytes = block_size * parallel_size;
     const auto local = initiator_->getLocalBufferBase(0, bytes);
     const auto remote = initiator_->getTargetBufferBase(0, bytes);
     ASSERT_TRUE(local.has_value());
@@ -141,8 +170,6 @@ TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
     auto* source = reinterpret_cast<void*>(*local);
     auto* destination = reinterpret_cast<void*>(*remote);
     std::string payload(bytes, 'x');
-    std::memcpy(source, payload.data(), bytes);
-    std::memset(destination, 0, bytes);
     uint64_t read_bytes = 0, write_bytes = 0;
     ASSERT_NO_FATAL_FAILURE(checkMetrics(read_bytes, write_bytes, block_size));
 
@@ -158,21 +185,32 @@ TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
     ASSERT_TRUE(input);
 
     std::vector<double> durations;
-    for (auto opcode :
-         {mooncake::tent::WRITE, mooncake::tent::READ, mooncake::tent::READ}) {
-        if (opcode == mooncake::tent::READ) std::memset(source, 0, bytes);
-        const double elapsed_us = initiator_->runSingleTransfer(
-            *local, segment, *remote, block_size, batch_size, opcode, 0,
-            IntentType::INTENT_UNSPEC);
-        ASSERT_GE(elapsed_us, 0);
-        durations.push_back(elapsed_us);
-        EXPECT_EQ(
-            std::memcmp(opcode == mooncake::tent::WRITE ? destination : source,
-                        payload.data(), bytes),
-            0);
-        (opcode == mooncake::tent::READ ? read_bytes : write_bytes) += bytes;
-        ASSERT_NO_FATAL_FAILURE(
-            checkMetrics(read_bytes, write_bytes, block_size));
+    // The first three transfers fall below the admission threshold. The next
+    // three use the same engine and file, but must contribute no split rows.
+    for (size_t batch_size : {serial_size, parallel_size}) {
+        SCOPED_TRACE(batch_size);
+        const size_t transferred = batch_size * block_size;
+        std::memcpy(source, payload.data(), transferred);
+        std::memset(destination, 0, transferred);
+        for (auto opcode : {mooncake::tent::WRITE, mooncake::tent::READ,
+                            mooncake::tent::READ}) {
+            ASSERT_TRUE(mooncake::tent::splitOutputEnabled());
+            if (opcode == mooncake::tent::READ)
+                std::memset(source, 0, transferred);
+            const double elapsed_us = initiator_->runSingleTransfer(
+                *local, segment, *remote, block_size, batch_size, opcode, 0,
+                IntentType::INTENT_UNSPEC);
+            ASSERT_GT(elapsed_us, 0);
+            if (batch_size == serial_size) durations.push_back(elapsed_us);
+            EXPECT_EQ(std::memcmp(opcode == mooncake::tent::WRITE ? destination
+                                                                  : source,
+                                  payload.data(), transferred),
+                      0);
+            (opcode == mooncake::tent::READ ? read_bytes : write_bytes) +=
+                transferred;
+            ASSERT_NO_FATAL_FAILURE(
+                checkMetrics(read_bytes, write_bytes, block_size));
+        }
     }
 
     mooncake::tent::closeSplitOutput();
@@ -180,9 +218,13 @@ TEST_F(BenchMetricsIntegrationTest, ExportedMetricsMatchCompletedTransfers) {
         std::string line;
         ASSERT_TRUE(std::getline(input, line));
         const auto sample = nlohmann::json::parse(line);
+        EXPECT_EQ(sample.at("batch_size").get<size_t>(), serial_size);
         EXPECT_DOUBLE_EQ(elapsed_us, sample.at("submit_us").get<double>() +
                                          sample.at("wait_us").get<double>());
     }
+    std::string extra;
+    EXPECT_FALSE(std::getline(input, extra)) << extra;
+    EXPECT_TRUE(input.eof());
 }
 
 }  // namespace

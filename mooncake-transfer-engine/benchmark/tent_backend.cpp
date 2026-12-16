@@ -526,7 +526,6 @@ double TENTBenchRunner::runSingleTransfer(
         return -1.0;
     };
 
-    XferBenchTimer parent_timer;
     auto build = [&](size_t begin, size_t end) {
         std::vector<Request> requests;
         requests.reserve(end - begin);
@@ -547,6 +546,7 @@ double TENTBenchRunner::runSingleTransfer(
         return requests;
     };
     if (!XferBenchConfig::notifi) {
+        XferBenchTimer parent_timer;
         auto parallel_result = engine_->tryParallelBatchTransfer(
             target_id, batch_size, build, std::chrono::seconds(30));
         if (parallel_result) {

@@ -311,13 +311,16 @@ Each completed non-parallel batch appends one buffered JSON line.
 
 For both classic and TENT, each ordinary batch contributes
 `submit_us + wait_us` to the transfer statistics. Exclude warmup rows and
-compute percentiles on these per-row sums. The timer stops before formatting
-and writing the log or releasing the batch. A slow output file can still
+compute percentiles on these per-row sums. Timing starts after batch allocation
+and request construction. It stops before formatting and writing the log or
+releasing the batch. A slow output file can still
 increase wall-clock `Avg Lat` and reduce `BW` by delaying the next transfer.
 Leave split logging disabled when measuring throughput.
 
-Batches accepted for parallel submission use one parent timer across the
-sub-batches and emit no split row. Their submit and wait phases can overlap.
+Batches accepted for parallel submission emit no split row. Their submit and
+wait phases can overlap, so one parent timer covers the whole parallel call,
+including sub-batch preparation and cleanup. Batches below the parallel
+submission threshold follow the ordinary timing rules.
 The split log is for control-path analysis. Neither `wait_us` nor table `BW`
 measures an application poll interval.
 

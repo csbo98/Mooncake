@@ -20,12 +20,14 @@
 #include "batch_submit.h"
 
 #include <gtest/gtest.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <optional>
+#include <thread>
 #include <unistd.h>
 
 namespace mooncake {
@@ -34,6 +36,10 @@ class TransferEngineImplTestPeer {
    public:
     static void install(tent::TransferEngine& engine,
                         std::shared_ptr<tent::Transport> transport) {
+        // Ignore MC_BATCH_SUBMIT_* inherited from the test environment.
+        // Only explicit parallel cases may submit on a worker.
+        engine.batch_submit_executor_ = std::make_shared<BatchSubmitExecutor>(
+            BatchSubmitExecutor::Config{});
         engine.impl_->swapTransportForTest(tent::RDMA, std::move(transport));
     }
     static std::weak_ptr<tent::ControlService> metadata(
@@ -85,12 +91,15 @@ class NoQuiesceTransport : public Transport {
     int polls = 0, freed_batches = 0, removed_buffers = 0, freed_buffers = 0;
     Batch* pending = nullptr;
     std::function<void()> on_stop;
+    std::function<void()> on_free;
+    std::thread::id submission_thread;
 
     Status allocateSubBatch(SubBatchRef& batch, size_t) override {
         batch = new Batch;
         return Status::OK();
     }
     Status freeSubBatch(SubBatchRef& batch) override {
+        if (on_free) on_free();
         ++freed_batches;
         if (pending == batch) pending = nullptr;
         delete batch;
@@ -99,6 +108,7 @@ class NoQuiesceTransport : public Transport {
     }
     Status submitTransferTasks(SubBatchRef batch,
                                const std::vector<Request>& requests) override {
+        submission_thread = std::this_thread::get_id();
         pending = static_cast<Batch*>(batch);
         pending->requests.insert(pending->requests.end(), requests.begin(),
                                  requests.end());
@@ -267,9 +277,14 @@ TEST_P(TENTTeardownTest, CompletedBatchReleasesEngineAndBuffer) {
     if (GetParam()) {
         closeSplitOutput();
         std::ifstream input(path_);
-        const auto sample = nlohmann::json::parse(input);
+        ASSERT_TRUE(input);
+        std::string line;
+        ASSERT_TRUE(std::getline(input, line));
+        const auto sample = nlohmann::json::parse(line);
         EXPECT_DOUBLE_EQ(elapsed_us, sample.at("submit_us").get<double>() +
                                          sample.at("wait_us").get<double>());
+        EXPECT_FALSE(std::getline(input, line));
+        EXPECT_TRUE(input.eof());
     }
     EXPECT_EQ(TENTBenchRunnerTestPeer::abandoned(*runner_), 0u);
     runner_.reset();
@@ -277,6 +292,57 @@ TEST_P(TENTTeardownTest, CompletedBatchReleasesEngineAndBuffer) {
     EXPECT_EQ(transport_->freed_batches, 1);
     EXPECT_EQ(transport_->removed_buffers, 1);
     EXPECT_EQ(transport_->freed_buffers, 1);
+}
+
+TEST_P(TENTTeardownTest, ParallelCompletedBatchUsesWorkerAndEmitsNoSplitRow) {
+    TransferEngineImplTestPeer::enableParallelBatchSubmit(*engine_);
+    ASSERT_TRUE(engine_->isBatchSubmitEligible(1));
+    ASSERT_TRUE(engine_->supportsParallelBatchSubmit(LOCAL_SEGMENT_ID));
+    const auto caller = std::this_thread::get_id();
+    EXPECT_GT(transfer(), 0);
+    EXPECT_NE(transport_->submission_thread, std::thread::id{});
+    EXPECT_NE(transport_->submission_thread, caller);
+    EXPECT_EQ(TENTBenchRunnerTestPeer::abandoned(*runner_), 0u);
+    EXPECT_EQ(static_cast<uint8_t*>(buffer_)[kSize - 1], 0x5a);
+    if (GetParam()) {
+        closeSplitOutput();
+        std::ifstream input(path_);
+        ASSERT_TRUE(input);
+        std::string line;
+        EXPECT_FALSE(std::getline(input, line));
+        EXPECT_TRUE(input.eof());
+    }
+    runner_.reset();
+    EXPECT_TRUE(metadata_.expired());
+    EXPECT_EQ(transport_->freed_batches, 1);
+    EXPECT_EQ(transport_->removed_buffers, 1);
+    EXPECT_EQ(transport_->freed_buffers, 1);
+}
+
+TEST_P(TENTTeardownTest, CompletedTransferSampleExcludesBatchCleanup) {
+    using Clock = std::chrono::steady_clock;
+    std::optional<Clock::duration> before_cleanup;
+    const auto started = Clock::now();
+    transport_->on_free = [&] {
+        const auto cleanup_start = Clock::now();
+        before_cleanup = cleanup_start - started;
+        // Make cleanup alone longer than the preceding work, but bound the
+        // wait if the process was suspended. The assertion uses only the
+        // observed time up to entry into the cleanup callback.
+        const auto timeout = cleanup_start + std::chrono::seconds(5);
+        while (Clock::now() - cleanup_start <= *before_cleanup &&
+               Clock::now() < timeout) {
+            std::this_thread::yield();
+        }
+    };
+    const double elapsed_us = transfer();
+    transport_->on_free = {};
+    ASSERT_TRUE(before_cleanup.has_value());
+    ASSERT_GE(elapsed_us, 0);
+    const std::chrono::duration<double, std::micro> upper_bound =
+        *before_cleanup;
+    EXPECT_LE(elapsed_us, upper_bound.count());
+    EXPECT_EQ(transport_->freed_batches, 1);
 }
 
 TEST_P(TENTTeardownTest, BatchDrainedAfterStopReleasesEngineAndBuffer) {
