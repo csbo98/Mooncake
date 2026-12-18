@@ -36,7 +36,6 @@ WATCHDOG_S = 15.0
 
 FAKE_ENGINE = textwrap.dedent(
     """
-    import ctypes
     import os
     import sys
     import time
@@ -50,19 +49,6 @@ FAKE_ENGINE = textwrap.dedent(
         with open(os.path.join(STATE_DIR, name), "w") as f:
             f.write(value)
 
-
-    class _HeapPool:
-        # The script's mmap flags are Linux-only; a heap buffer works anywhere.
-        def __init__(self, size, **_kwargs):
-            self._buf = ctypes.create_string_buffer(size)
-            self.size = size
-            self.addr = ctypes.addressof(self._buf)
-
-        def close(self):
-            self.addr = 0
-
-
-    sys.modules["__main__"].MemoryPool = _HeapPool
 
     if IS_TARGET:
         _record("target.pid", str(os.getpid()))
@@ -235,6 +221,9 @@ class LoopbackStartupTest(unittest.TestCase):
         )
         self.assertEqual(result.stdout, "")
 
+    @unittest.skipUnless(
+        sys.platform.startswith("linux"), "MemoryPool uses Linux-only mmap flags"
+    )
     def test_ready_target_is_used_then_stopped(self) -> None:
         result, _ = self._run_loopback("ready")
         self.assertEqual(result.returncode, 1, result.stderr)
