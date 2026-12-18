@@ -367,7 +367,7 @@ int processBatchSizes(
     return 0;
 }
 
-int main(int argc, char* argv[]) {
+int runBenchmark(int argc, char* argv[]) {
     gflags::SetUsageMessage(
         "Mooncake Transfer Engine Benchmarking Tool\n"
         "Usage: ./tebench [options]");
@@ -465,4 +465,14 @@ int main(int argc, char* argv[]) {
         LOG(ERROR) << "No benchmark case ran: every sweep point was skipped";
     }
     return sweepExitStatus(interrupted, ran_any);
+}
+
+int main(int argc, char* argv[]) {
+    const int status = runBenchmark(argc, argv);
+    if (!closeSplitOutput()) {
+        LOG(ERROR) << "failed to write split JSONL output: "
+                   << XferBenchConfig::split_output_jsonl;
+        return EXIT_FAILURE;
+    }
+    return status;
 }

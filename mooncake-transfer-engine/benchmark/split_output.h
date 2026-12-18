@@ -54,7 +54,9 @@ bool formatSplitXferLine(char* buf, size_t cap, const SplitXferSample& sample,
                          size_t* written);
 
 bool openSplitOutput(const std::string& path, std::string* error);
-void closeSplitOutput();
+
+// Call after workers stop. Returns false on write or close failure.
+bool closeSplitOutput();
 
 // One buffered write. Call only after splitOutputEnabled() is true.
 void logSplitXfer(const SplitXferSample& sample);

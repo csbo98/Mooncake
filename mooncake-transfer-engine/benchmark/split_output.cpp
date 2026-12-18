@@ -57,7 +57,12 @@ bool formatSplitXferLine(char* buf, size_t cap, const SplitXferSample& sample,
 }
 
 bool openSplitOutput(const std::string& path, std::string* error) {
-    closeSplitOutput();
+    if (!closeSplitOutput()) {
+        if (error != nullptr) {
+            *error = "failed to write previous split JSONL output";
+        }
+        return false;
+    }
     auto out =
         std::make_unique<std::ofstream>(path, std::ios::out | std::ios::app);
     if (!*out) {
@@ -71,19 +76,21 @@ bool openSplitOutput(const std::string& path, std::string* error) {
     g_split_output_enabled = true;
     static bool registered_atexit = false;
     if (!registered_atexit) {
-        std::atexit(closeSplitOutput);
+        std::atexit([] { closeSplitOutput(); });
         registered_atexit = true;
     }
     return true;
 }
 
-void closeSplitOutput() {
+bool closeSplitOutput() {
     std::lock_guard<std::mutex> lock(g_split_output_mu);
     g_split_output_enabled = false;
-    if (g_split_output) {
-        g_split_output->flush();
-        g_split_output.reset();
-    }
+    if (!g_split_output) return true;
+    // close() flushes the buffer and preserves any earlier write failure.
+    g_split_output->close();
+    const bool ok = !g_split_output->fail();
+    g_split_output.reset();
+    return ok;
 }
 
 void logSplitXfer(const SplitXferSample& sample) {

@@ -14,10 +14,13 @@
 
 #include "split_output.h"
 
+#include <csignal>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <limits>
 #include <string>
+#include <sys/resource.h>
 #include <thread>
 #include <unistd.h>
 
@@ -33,6 +36,47 @@ std::string makeTempPath() {
     EXPECT_GE(fd, 0);
     if (fd >= 0) close(fd);
     return path;
+}
+
+// Limit only the child. Opening succeeds, but the file cannot grow.
+void writeToLimitedFile(const std::string& path, int rows) {
+    if (std::signal(SIGXFSZ, SIG_IGN) == SIG_ERR) std::_Exit(2);
+    struct rlimit limit{};
+    if (setrlimit(RLIMIT_FSIZE, &limit) != 0) std::_Exit(3);
+    std::string error;
+    if (!openSplitOutput(path, &error)) std::_Exit(4);
+    for (int i = 0; i < rows; ++i) {
+        logSplitXfer({4096, 1, false, 10000, 20000, 3});
+    }
+}
+
+TEST(SplitOutputDeathTest, ReportsWriteFailureOnClose) {
+    const std::string path = makeTempPath();
+    // One row fits in the stream buffer. Many rows force an earlier write.
+    for (int rows : {1, 1024}) {
+        EXPECT_EXIT(
+            {
+                writeToLimitedFile(path, rows);
+                const bool ok = closeSplitOutput();
+                std::_Exit(!ok && !splitOutputEnabled() ? 0 : 1);
+            },
+            testing::ExitedWithCode(0), "");
+    }
+    std::remove(path.c_str());
+}
+
+TEST(SplitOutputDeathTest, ReportsBufferedWriteFailureOnReopen) {
+    const std::string path = makeTempPath();
+    EXPECT_EXIT(
+        {
+            writeToLimitedFile(path, 1);
+            std::string error;
+            const bool reopened = openSplitOutput(path, &error);
+            std::_Exit(
+                !reopened && !error.empty() && !splitOutputEnabled() ? 0 : 1);
+        },
+        testing::ExitedWithCode(0), "");
+    std::remove(path.c_str());
 }
 
 TEST(SplitOutputTest, FormatsJsonLineInMicroseconds) {
@@ -95,8 +139,9 @@ TEST(SplitOutputTest, AppendsOneLinePerTransfer) {
     EXPECT_TRUE(splitOutputEnabled());
     logSplitXfer({4096, 1, true, 10000, 20000, 3});
     logSplitXfer({4096, 1, false, 11500, 21250, 4});
-    closeSplitOutput();
+    EXPECT_TRUE(closeSplitOutput());
     EXPECT_FALSE(splitOutputEnabled());
+    EXPECT_TRUE(closeSplitOutput());
 
     std::ifstream in(path);
     std::string line1, line2, extra;
