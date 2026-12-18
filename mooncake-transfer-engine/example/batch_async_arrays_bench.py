@@ -43,6 +43,7 @@ import hashlib
 import itertools
 import json
 import os
+import selectors
 import signal
 import statistics
 import subprocess
@@ -55,6 +56,8 @@ try:
     import numpy as np
 except ImportError:
     np = None  # type: ignore[assignment]
+
+TARGET_READY_TIMEOUT_S = 30.0
 
 
 def _import_engine() -> tuple[Any, Any]:
@@ -880,6 +883,47 @@ def run_initiator(args: argparse.Namespace, peer: str) -> None:
         pool.close()
 
 
+def _wait_for_target_ready(proc: subprocess.Popen[str], timeout_s: float) -> Any:
+    """Return the TARGET_READY payload, raising once ``timeout_s`` has passed.
+
+    The pipe is read with ``selectors`` and ``os.read`` because ``readline()``
+    blocks past the deadline while the target is silent or stuck mid-line.
+    """
+    assert proc.stdout is not None
+    deadline = time.monotonic() + timeout_s
+    fd = proc.stdout.fileno()
+    pending = b""
+    stdout_open = True
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            if proc.poll() is not None:
+                raise RuntimeError(
+                    f"Target exited ({proc.returncode}):\n{proc.stderr.read() if proc.stderr else ''}"
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Timed out waiting for local target subprocess")
+            if not stdout_open:
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+                continue
+            # Short slices keep the exit check prompt even if another process
+            # still holds the write end of the pipe.
+            if not selector.select(min(remaining, 0.2)):
+                continue
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                stdout_open = False
+                continue
+            *lines, pending = (pending + chunk).split(b"\n")
+            for line in lines:
+                if line.startswith(b"TARGET_READY:"):
+                    return json.loads(line[len(b"TARGET_READY:") :])
+
+
 def run_loopback(args: argparse.Namespace) -> None:
     cmd = [
         sys.executable,
@@ -900,18 +944,7 @@ def run_loopback(args: argparse.Namespace) -> None:
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1
     )
     try:
-        info, deadline = None, time.monotonic() + 30.0
-        assert proc.stdout is not None
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"Target exited ({proc.returncode}):\n{proc.stderr.read() if proc.stderr else ''}"
-                )
-            if (line := proc.stdout.readline()).startswith("TARGET_READY:"):
-                info = json.loads(line.partition(":")[2])
-                break
-        if info is None:
-            raise RuntimeError("Timed out waiting for local target subprocess")
+        info = _wait_for_target_ready(proc, TARGET_READY_TIMEOUT_S)
         init_args = argparse.Namespace(**vars(args))
         init_args.local_server_name = "127.0.0.1"
         init_args.metadata_server = "P2PHANDSHAKE"
