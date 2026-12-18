@@ -42,6 +42,7 @@ import ctypes.util
 import hashlib
 import itertools
 import json
+import locale
 import os
 import selectors
 import signal
@@ -58,6 +59,8 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 TARGET_READY_TIMEOUT_S = 30.0
+# Exit diagnostics keep at most one default Linux pipe buffer of target stderr.
+_TARGET_STDERR_TAIL_BYTES = 65536
 
 
 def _import_engine() -> tuple[Any, Any]:
@@ -886,42 +889,51 @@ def run_initiator(args: argparse.Namespace, peer: str) -> None:
 def _wait_for_target_ready(proc: subprocess.Popen[str], timeout_s: float) -> Any:
     """Return the TARGET_READY payload, raising once ``timeout_s`` has passed.
 
-    The pipe is read with ``selectors`` and ``os.read`` because ``readline()``
-    blocks past the deadline while the target is silent or stuck mid-line.
+    Both pipes are drained with ``selectors`` and ``os.read``: ``readline()``
+    blocks while the target is silent or stuck mid-line, and an unread stderr
+    pipe can fill up and stall the target before it reports ready.
     """
-    assert proc.stdout is not None
+    assert proc.stdout is not None and proc.stderr is not None
     deadline = time.monotonic() + timeout_s
-    fd = proc.stdout.fileno()
-    pending = b""
-    stdout_open = True
+    out_fd, err_fd = proc.stdout.fileno(), proc.stderr.fileno()
+    pending = err_tail = b""
     with selectors.DefaultSelector() as selector:
-        selector.register(fd, selectors.EVENT_READ)
-        while True:
-            if proc.poll() is not None:
-                raise RuntimeError(
-                    f"Target exited ({proc.returncode}):\n{proc.stderr.read() if proc.stderr else ''}"
-                )
+        selector.register(out_fd, selectors.EVENT_READ)
+        selector.register(err_fd, selectors.EVENT_READ)
+        while proc.poll() is None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RuntimeError("Timed out waiting for local target subprocess")
-            if not stdout_open:
+            if not selector.get_map():
                 try:
                     proc.wait(timeout=remaining)
                 except subprocess.TimeoutExpired:
                     pass
                 continue
             # Short slices keep the exit check prompt even if another process
-            # still holds the write end of the pipe.
-            if not selector.select(min(remaining, 0.2)):
-                continue
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                stdout_open = False
-                continue
-            *lines, pending = (pending + chunk).split(b"\n")
-            for line in lines:
-                if line.startswith(b"TARGET_READY:"):
-                    return json.loads(line[len(b"TARGET_READY:") :])
+            # still holds the write end of a pipe.
+            for key, _ in selector.select(min(remaining, 0.2)):
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fd)
+                elif key.fd == err_fd:
+                    err_tail = (err_tail + chunk)[-_TARGET_STDERR_TAIL_BYTES:]
+                else:
+                    *lines, pending = (pending + chunk).split(b"\n")
+                    for line in lines:
+                        if line.startswith(b"TARGET_READY:"):
+                            return json.loads(line[len(b"TARGET_READY:") :])
+        # A descendant may still hold stderr open, so take only what the
+        # target left buffered instead of waiting for EOF.
+        if out_fd in selector.get_map():
+            selector.unregister(out_fd)
+        while selector.get_map() and selector.select(0):
+            chunk = os.read(err_fd, 65536)
+            err_tail = (err_tail + chunk)[-_TARGET_STDERR_TAIL_BYTES:]
+            if not chunk or time.monotonic() > deadline:
+                break
+    stderr = err_tail.decode(locale.getpreferredencoding(False), errors="replace")
+    raise RuntimeError(f"Target exited ({proc.returncode}):\n{stderr}")
 
 
 def run_loopback(args: argparse.Namespace) -> None:
@@ -957,6 +969,9 @@ def run_loopback(args: argparse.Namespace) -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def main() -> None:

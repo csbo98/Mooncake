@@ -33,10 +33,17 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parents[1] / "example" / "batch_async_arrays_bench.py"
 READY_TIMEOUT_S = 2.0
 WATCHDOG_S = 15.0
+# More than a default Linux pipe buffer, so an unread stderr pipe would stall.
+FAKE_STDERR_BYTES = 200 * 1024
+
+linux_only = unittest.skipUnless(
+    sys.platform.startswith("linux"), "MemoryPool uses Linux-only mmap flags"
+)
 
 FAKE_ENGINE = textwrap.dedent(
     """
     import os
+    import subprocess
     import sys
     import time
 
@@ -48,6 +55,12 @@ FAKE_ENGINE = textwrap.dedent(
     def _record(name, value=""):
         with open(os.path.join(STATE_DIR, name), "w") as f:
             f.write(value)
+
+
+    def _write_stderr_filler():
+        line = "x" * 1023 + "\\n"
+        sys.stderr.write(line * (int(os.environ["FAKE_STDERR_BYTES"]) // len(line)))
+        sys.stderr.flush()
 
 
     if IS_TARGET:
@@ -66,6 +79,22 @@ FAKE_ENGINE = textwrap.dedent(
             print("fake engine log line", flush=True)
             sys.stderr.write("fake target failure\\n")
             sys.exit(3)
+        elif BEHAVIOR == "exit_with_descendant":
+            # The descendant inherits stdout and stderr and keeps them open.
+            descendant = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(600)"]
+            )
+            _record("descendant.pid", str(descendant.pid))
+            sys.stderr.write("fake target failure\\n")
+            sys.stderr.flush()
+            # Skip interpreter shutdown, which would warn about the descendant.
+            os._exit(5)
+        elif BEHAVIOR == "large_stderr_exit":
+            _write_stderr_filler()
+            sys.stderr.write("fake target failure\\n")
+            sys.exit(3)
+        elif BEHAVIOR == "large_stderr_ready":
+            _write_stderr_filler()
         elif BEHAVIOR == "ready":
             print("fake engine log line", flush=True)
 
@@ -142,16 +171,17 @@ class LoopbackStartupTest(unittest.TestCase):
         self.fake_path = str(root / "fake")
         self.state = root / "state"
         self.state.mkdir()
-        self.addCleanup(self._kill_leftover_target)
+        self.addCleanup(self._kill_leftover_processes)
 
-    def _target_pid(self) -> int | None:
-        pid_file = self.state / "target.pid"
+    def _recorded_pid(self, name: str) -> int | None:
+        pid_file = self.state / f"{name}.pid"
         return int(pid_file.read_text()) if pid_file.exists() else None
 
-    def _kill_leftover_target(self) -> None:
-        pid = self._target_pid()
-        if pid is not None and _alive(pid):
-            os.kill(pid, signal.SIGKILL)
+    def _kill_leftover_processes(self) -> None:
+        for name in ("target", "descendant"):
+            pid = self._recorded_pid(name)
+            if pid is not None and _alive(pid):
+                os.kill(pid, signal.SIGKILL)
 
     def _run_loopback(
         self, behavior: str, ready_timeout_s: float | None = None
@@ -173,6 +203,9 @@ class LoopbackStartupTest(unittest.TestCase):
             PYTHONPATH=os.pathsep.join(filter(None, python_path)),
             FAKE_ENGINE_STATE_DIR=str(self.state),
             FAKE_TARGET_BEHAVIOR=behavior,
+            FAKE_STDERR_BYTES=str(FAKE_STDERR_BYTES),
+            # Report pipes or processes the benchmark leaves unclosed.
+            PYTHONWARNINGS="always::ResourceWarning",
         )
         start = time.monotonic()
         try:
@@ -191,6 +224,11 @@ class LoopbackStartupTest(unittest.TestCase):
             )
         return result, time.monotonic() - start
 
+    def _assert_no_resource_warning(
+        self, result: subprocess.CompletedProcess[str]
+    ) -> None:
+        self.assertNotIn("ResourceWarning", result.stderr)
+
     def _assert_times_out_and_stops_target(self, behavior: str) -> None:
         result, elapsed = self._run_loopback(behavior, READY_TIMEOUT_S)
         self.assertEqual(result.returncode, 1, result.stderr)
@@ -199,10 +237,11 @@ class LoopbackStartupTest(unittest.TestCase):
             result.stderr,
         )
         self.assertGreaterEqual(elapsed, READY_TIMEOUT_S)
-        pid = self._target_pid()
+        pid = self._recorded_pid("target")
         self.assertIsNotNone(pid, "the fake target never started")
         assert pid is not None
         self.assertFalse(_alive(pid), "the target subprocess was left running")
+        self._assert_no_resource_warning(result)
 
     def test_silent_target_times_out(self) -> None:
         self._assert_times_out_and_stops_target("silent")
@@ -220,12 +259,36 @@ class LoopbackStartupTest(unittest.TestCase):
             "RuntimeError: Target exited (3):\nfake target failure\n", result.stderr
         )
         self.assertEqual(result.stdout, "")
+        self._assert_no_resource_warning(result)
 
-    @unittest.skipUnless(
-        sys.platform.startswith("linux"), "MemoryPool uses Linux-only mmap flags"
-    )
-    def test_ready_target_is_used_then_stopped(self) -> None:
-        result, _ = self._run_loopback("ready")
+    def test_exit_is_reported_while_a_descendant_holds_the_pipes(self) -> None:
+        result, elapsed = self._run_loopback("exit_with_descendant", READY_TIMEOUT_S)
+        self.assertIsNotNone(
+            self._recorded_pid("descendant"), "the fake target never started"
+        )
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(
+            "RuntimeError: Target exited (5):\nfake target failure\n", result.stderr
+        )
+        self.assertLess(elapsed, READY_TIMEOUT_S)
+        self._assert_no_resource_warning(result)
+
+    def test_large_startup_stderr_before_exit_keeps_a_bounded_tail(self) -> None:
+        result, _ = self._run_loopback("large_stderr_exit", READY_TIMEOUT_S)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("RuntimeError: Target exited (3):\n", result.stderr)
+        self.assertIn("x" * 1023 + "\n", result.stderr)
+        self.assertTrue(
+            result.stderr.rstrip("\n").endswith("\nfake target failure"),
+            result.stderr[-200:],
+        )
+        self.assertLess(len(result.stderr), FAKE_STDERR_BYTES // 2)
+        self._assert_no_resource_warning(result)
+
+    def _assert_ready_target_is_used_then_stopped(
+        self, behavior: str, ready_timeout_s: float | None = None
+    ) -> None:
+        result, _ = self._run_loopback(behavior, ready_timeout_s)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("Failed to get remote buffer from 127.0.0.1:4242", result.stderr)
         self.assertEqual(result.stdout, "")
@@ -234,21 +297,44 @@ class LoopbackStartupTest(unittest.TestCase):
             (self.state / "target.stopped").exists(),
             "the target did not shut down through its SIGTERM handler",
         )
-        pid = self._target_pid()
+        pid = self._recorded_pid("target")
         assert pid is not None
         self.assertFalse(_alive(pid))
+        self._assert_no_resource_warning(result)
+
+    @linux_only
+    def test_ready_target_is_used_then_stopped(self) -> None:
+        self._assert_ready_target_is_used_then_stopped("ready")
+
+    @linux_only
+    def test_large_startup_stderr_does_not_stall_readiness(self) -> None:
+        self._assert_ready_target_is_used_then_stopped(
+            "large_stderr_ready", READY_TIMEOUT_S
+        )
 
 
 class WaitForTargetReadyTest(unittest.TestCase):
     def test_ready_line_split_across_writes(self) -> None:
+        bench = _load_bench()
         child = textwrap.dedent(
             """
+            import fcntl
             import sys
+            import termios
             import time
+            from array import array
 
             sys.stdout.write("log line\\nTARGET_")
             sys.stdout.flush()
-            time.sleep(0.2)
+            # Hold back the rest of the line until the reader has drained the
+            # pipe (Linux reports a pipe's unread bytes on either end).
+            unread = array("i", [0])
+            give_up = time.monotonic() + 5
+            while time.monotonic() < give_up:
+                fcntl.ioctl(1, termios.FIONREAD, unread)
+                if unread[0] == 0:
+                    break
+                time.sleep(0.01)
             sys.stdout.write('READY:{"server_name": "10.0.0.1:1"}\\n')
             sys.stdout.flush()
             time.sleep(600)
@@ -265,7 +351,7 @@ class WaitForTargetReadyTest(unittest.TestCase):
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)
-        info = _load_bench()._wait_for_target_ready(proc, WATCHDOG_S)
+        info = bench._wait_for_target_ready(proc, WATCHDOG_S)
         self.assertEqual(info, {"server_name": "10.0.0.1:1"})
 
 
