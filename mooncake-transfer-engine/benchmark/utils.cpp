@@ -161,7 +161,8 @@ DEFINE_string(
     "classic shm hugepage mount. Empty uses the size-specific "
     "default (/dev/hugepages, /dev/hugepages-512M, /dev/hugepages-1G).");
 DEFINE_bool(notifi, false,
-            "Enable RDMA notification for performance measurement.");
+            "tent only: enable RDMA notification for performance "
+            "measurement.");
 DEFINE_string(tent_transport_hint, "unspec",
               "tent only: per-request transport_hint. "
               "unspec|rdma|tcp|hp_tcp|shm|nvlink|gds|io_uring|mnnvl|ascend|"

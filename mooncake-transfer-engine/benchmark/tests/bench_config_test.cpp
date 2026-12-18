@@ -15,10 +15,13 @@
 #include "common.h"
 #include "bench_config.h"
 
+#include <gflags/gflags.h>
 #include <gtest/gtest.h>
 
 #include <cstring>
 #include <numeric>
+#include <string>
+#include <vector>
 
 namespace mooncake::tent {
 namespace {
@@ -115,6 +118,65 @@ TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
 
     XferBenchConfig::xport_type = saved_transport;
     XferBenchConfig::check_consistency = saved_check;
+}
+
+// Parses `args` the way tebench's main() does, then validates them. Flags are
+// restored afterwards, so each call starts from the flag defaults.
+bool validateArgs(std::vector<std::string> args, std::string* error) {
+    gflags::FlagSaver saver;
+    std::string program = "tebench";
+    std::vector<char*> argv{program.data()};
+    for (auto& arg : args) argv.push_back(arg.data());
+    int argc = static_cast<int>(argv.size());
+    char** argv_ptr = argv.data();
+    gflags::ParseCommandLineFlags(&argc, &argv_ptr, true);
+    XferBenchConfig::loadFromFlags();
+    BenchConfig config;
+    return validateConfig(&config, error);
+}
+
+const std::vector<std::string> kClassicInitiator = {
+    "--backend=classic", "--xport_type=tcp", "--target_seg_name=127.0.0.1:1"};
+
+std::vector<std::string> with(std::vector<std::string> args,
+                              const std::string& extra) {
+    args.push_back(extra);
+    return args;
+}
+
+TEST(BenchConfigTest, ClassicInitiatorRejectsNotifi) {
+    for (const char* enable : {"--notifi", "--notifi=true", "--notifi=1"}) {
+        std::string error;
+        EXPECT_FALSE(validateArgs(with(kClassicInitiator, enable), &error))
+            << enable;
+        EXPECT_NE(error.find("--notifi"), std::string::npos)
+            << enable << ": " << error;
+    }
+}
+
+TEST(BenchConfigTest, ClassicAcceptsNotifiOff) {
+    for (const char* disable : {"--notifi=false", "--nonotifi"}) {
+        std::string error;
+        EXPECT_TRUE(validateArgs(with(kClassicInitiator, disable), &error))
+            << disable << ": " << error;
+    }
+    std::string error;
+    EXPECT_TRUE(validateArgs(kClassicInitiator, &error)) << error;
+}
+
+TEST(BenchConfigTest, TentInitiatorAcceptsNotifi) {
+    std::string error;
+    EXPECT_TRUE(validateArgs({"--backend=tent", "--xport_type=tcp",
+                              "--target_seg_name=127.0.0.1:1", "--notifi=true"},
+                             &error))
+        << error;
+}
+
+TEST(BenchConfigTest, ClassicTargetIgnoresNotifi) {
+    std::string error;
+    EXPECT_TRUE(validateArgs(
+        {"--backend=classic", "--xport_type=tcp", "--notifi=true"}, &error))
+        << error;
 }
 
 }  // namespace

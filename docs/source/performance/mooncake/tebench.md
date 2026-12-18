@@ -389,7 +389,7 @@ Example:
 
 ### 5.3 Notification Feature (`--notifi`)
 
-When enabled, the benchmark sends a notification message along with each transfer batch:
+TENT only. When enabled on a `--backend=tent` initiator, the benchmark sends a notification message along with each transfer batch:
 
 * The notification contains the `target_addr` as the message payload
 * The peer can verify the notification was received correctly by checking the message
@@ -398,8 +398,14 @@ When enabled, the benchmark sends a notification message along with each transfe
 Example:
 
 ```bash
-./tebench --target_seg_name=<SEG> --notifi=true
+./tebench --target_seg_name=<SEG> --backend=tent --notifi=true
 ```
+
+`--notifi` and `--notifi=true` enable it; `--notifi=false` and `--nonotifi`
+disable it. Boolean flags take no space-separated value, so `--notifi false`
+enables it. The classic tebench runner does not send notifications, so a
+`--backend=classic` initiator with `--notifi` enabled exits before connecting
+with `--notifi is supported only by the tent backend`.
 
 > This feature is primarily for testing notification mechanisms. The notification message contains the target address for verification purposes.
 

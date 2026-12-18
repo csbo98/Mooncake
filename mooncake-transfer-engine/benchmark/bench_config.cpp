@@ -434,6 +434,10 @@ bool validateConfig(BenchConfig* config, std::string* error) {
     if (!validateDeadlineAndIntent(*config, error)) return false;
     // The target ignores the operation and sweep flags.
     if (XferBenchConfig::target_seg_name.empty()) return true;
+    // The classic runner submits batches without a notification.
+    if (XferBenchConfig::notifi && XferBenchConfig::backend != "tent") {
+        return fail(error, "--notifi is supported only by the tent backend");
+    }
     if (!parseOpMode(&config->op_mode, error)) return false;
     return validateSweep(error) && validateLayouts(*config, error);
 }

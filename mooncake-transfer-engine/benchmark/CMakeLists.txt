@@ -182,6 +182,16 @@ if(BUILD_UNIT_TESTS)
     tebench_reject_negative_warmup
     PROPERTIES PASS_REGULAR_EXPRESSION "--warmup_ms must be non-negative"
                TIMEOUT 10)
+  add_test(
+    NAME tebench_reject_classic_notifi
+    COMMAND
+      ${CMAKE_COMMAND} -E env ${TEBENCH_HELP_ENV} $<TARGET_FILE:tebench>
+      --backend=classic --xport_type=tcp --target_seg_name=127.0.0.1:1
+      --notifi=true)
+  set_tests_properties(
+    tebench_reject_classic_notifi
+    PROPERTIES PASS_REGULAR_EXPRESSION
+               "--notifi is supported only by the tent backend" TIMEOUT 10)
   # Target mode on the classic backend, which used to start with no buffers.
   add_test(
     NAME tebench_reject_unknown_seg_type
