@@ -120,9 +120,17 @@ TEST(BenchConfigTest, HpTcpDiscreteGapConsistency) {
     XferBenchConfig::check_consistency = saved_check;
 }
 
-// Parses `args` the way tebench's main() does, then validates them. Flags are
-// restored afterwards, so each call starts from the flag defaults.
+// Reloads XferBenchConfig from the flags when it goes out of scope.
+struct ReloadConfigOnExit {
+    ~ReloadConfigOnExit() { XferBenchConfig::loadFromFlags(); }
+};
+
+// Parses `args` the way tebench's main() does, then validates them. Afterwards
+// the flags are restored and XferBenchConfig is reloaded from them, so parsed
+// values do not leak into later tests.
 bool validateArgs(std::vector<std::string> args, std::string* error) {
+    // Declared before `saver` so it runs after the flags are restored.
+    ReloadConfigOnExit reload;
     gflags::FlagSaver saver;
     std::string program = "tebench";
     std::vector<char*> argv{program.data()};
@@ -177,6 +185,15 @@ TEST(BenchConfigTest, ClassicTargetIgnoresNotifi) {
     EXPECT_TRUE(validateArgs(
         {"--backend=classic", "--xport_type=tcp", "--notifi=true"}, &error))
         << error;
+}
+
+TEST(BenchConfigTest, ValidateArgsDoesNotLeakIntoConfig) {
+    std::string error;
+    validateArgs(with(kClassicInitiator, "--notifi=true"), &error);
+    EXPECT_NE(XferBenchConfig::backend, "classic");
+    EXPECT_NE(XferBenchConfig::xport_type, "tcp");
+    EXPECT_TRUE(XferBenchConfig::target_seg_name.empty());
+    EXPECT_FALSE(XferBenchConfig::notifi);
 }
 
 }  // namespace
